@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 
-from agent_trace import anomaly, assemble, cli, store
+from agent_trace import anomaly, assemble, cli, simulate, store
 from agent_trace.model import Span
 
 
@@ -215,6 +215,24 @@ class StoreTests(unittest.TestCase):
         assert run("ingest", db, str(src)) == {"received": 12, "new": 12}
         assert run("ingest", db, str(src))["new"] == 0
         assert run("assemble", db, "--anomalies")["spans"] == 6
+
+    def test_simulator_is_deterministic_and_skew_correction_helps(self):
+        self.assertEqual(simulate.simulate(3).fragments, simulate.simulate(3).fragments)
+        before = after = 0
+        for seed in range(30):
+            sim = simulate.simulate(seed, spans=50, services=4)
+            with store.SpanStore(str(self.tmp / f"s{seed}.db"), synchronous="NORMAL") as s:
+                s.ingest(sim.fragments)
+                recs = s.spans("sim")
+            for flag in (False, True):
+                asm = assemble.assemble(recs, correct_skew=flag)
+                by = {x.id: x for x in asm.spans}
+                bad = sum(1 for x in asm.spans if x.parent is not None and (x.start < by[x.parent].start - 1e-9 or x.end > by[x.parent].end + 1e-9))
+                if flag:
+                    after += bad
+                else:
+                    before += bad
+        self.assertLess(after, before * 0.7)  # measured ratio is about 0.46; the bound leaves room for seed variation
 
 
 if __name__ == "__main__":

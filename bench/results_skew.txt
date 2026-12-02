@@ -1,0 +1,3 @@
+seeds=200 spans=60 services=4 max_skew=2.0s end_loss=0.1 span_loss=0.05
+containment violations per trace: before 5.87 after 2.69
+mean abs clock error (s): before 0.752 after 0.443

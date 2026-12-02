@@ -6,7 +6,6 @@ clock offsets are estimated from the rule that a synchronous child lies inside i
 """
 from __future__ import annotations
 
-import statistics
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,40 +22,58 @@ class Assembly:
     services: dict[int, str] = field(default_factory=dict)
 
 
-def _shift_needed(parent: tuple[float, float], child: tuple[float, float]) -> float:
-    """Smallest-magnitude shift of the child interval that places it inside the parent. Zero if it already fits or cannot fit."""
-    lo, hi = parent[0] - child[0], parent[1] - child[1]
-    if lo > hi:  # child longer than parent: no shift can contain it
-        return 0.0
-    if lo <= 0 <= hi:
-        return 0.0
-    return lo if lo > 0 else hi
+def _best_point(intervals: list[tuple[float, float]], mode: str = "near") -> float:
+    """The point covered by the most intervals, the point of that region nearest zero (the smallest correction that restores containment) (sweep line over interval endpoints)."""
+    events = sorted([(lo, 0, 1) for lo, _ in intervals] + [(hi, 1, -1) for _, hi in intervals])
+    best, depth, open_at = 0, 0, 0.0
+    segments: list[tuple[float, float]] = []
+    for x, _, delta in events:
+        if delta == 1:
+            depth += 1
+            if depth > best:
+                best, segments = depth, []
+            if depth == best:
+                open_at = x
+        else:
+            if depth == best:
+                segments.append((open_at, x))
+            depth -= 1
+    lo, hi = min(segments, key=lambda s: (abs(min(max(0.0, s[0]), s[1])), s))
+    return (lo + hi) / 2 if mode == "mid" else min(max(0.0, lo), hi)
 
 
 def estimate_offsets(recs: dict[str, dict[str, Any]]) -> dict[str, float]:
-    """Per-service clock offsets. The earliest-starting root's service is the reference (offset 0); other services are fixed by
-    breadth-first propagation over cross-service parent/child edges, taking the median shift of each service's edges."""
+    """Per-service clock offsets (seconds to add). A synchronous child lies inside its parent, so each cross-service edge allows an
+    interval of offsets for the service whose clock is not yet known. The estimate is the point inside the most intervals (so a few
+    wrong edges, from lost spans or genuinely asynchronous children, are outvoted), nearest zero among ties. The earliest-starting
+    root's service is the reference. Offsets propagate outward breadth-first, in both directions along edges."""
     interval = {k: (r["start"], r["end"] if r["end"] is not None else r["start"]) for k, r in recs.items() if r["start"] is not None}
     roots = sorted((k for k, r in recs.items() if k in interval and (r["parent"] is None or r["parent"] not in interval)),
                    key=lambda k: (interval[k][0], k))
     offsets: dict[str, float] = {}
     if roots:
         offsets[recs[roots[0]]["service"]] = 0.0
-    changed = True
-    while changed:
-        changed = False
-        votes: dict[str, list[float]] = defaultdict(list)
+    while True:
+        votes: dict[str, list[tuple[float, float]]] = defaultdict(list)
         for k, r in recs.items():
             p = recs.get(r["parent"]) if r["parent"] else None
             if k not in interval or p is None or p["span"] not in interval or p["service"] == r["service"]:
                 continue
-            if p["service"] in offsets and r["service"] not in offsets:
-                po, (ps, pe) = offsets[p["service"]], interval[p["span"]]
-                cs, ce = interval[k]
-                votes[r["service"]].append(_shift_needed((ps + po, pe + po), (cs, ce)))
-        for service, shifts in votes.items():
-            offsets[service] = statistics.median(shifts)
-            changed = True
+            (ps, pe), (cs, ce) = interval[p["span"]], interval[k]
+            if p["service"] in offsets and r["service"] not in offsets:  # child clock unknown
+                po = offsets[p["service"]]
+                lo, hi = ps + po - cs, pe + po - ce
+                if lo <= hi:
+                    votes[r["service"]].append((lo, hi))
+            elif r["service"] in offsets and p["service"] not in offsets:  # parent clock unknown
+                co = offsets[r["service"]]
+                lo, hi = ce + co - pe, cs + co - ps
+                if lo <= hi:
+                    votes[p["service"]].append((lo, hi))
+        fresh = {s: _best_point(v) for s, v in votes.items()}
+        if not fresh:
+            break
+        offsets.update(fresh)
     for r in recs.values():
         offsets.setdefault(r["service"], 0.0)
     return offsets
