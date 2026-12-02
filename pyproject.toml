@@ -6,11 +6,11 @@ build-backend = "setuptools.build_meta"
 name = "agent.trace"
 version = "0.2.0"
 description = "Tracing for agent runs with no vendor and no collector: asyncio and thread aware spans, cost and token usage, blocking-path analysis, OpenTelemetry and Perfetto export, tamper-evident trace files. Dependency-free Python."
-classifiers = ["Typing :: Typed", "Programming Language :: Python :: 3", "License :: OSI Approved :: MIT License"]
+classifiers = ["Typing :: Typed", "Programming Language :: Python :: 3", "License :: Other/Proprietary License"]
 keywords = ["llm", "agents", "tracing", "observability", "opentelemetry", "perfetto"]
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 authors = [{ name = "AndMaverick LLC" }]
 
 [tool.setuptools.packages.find]
