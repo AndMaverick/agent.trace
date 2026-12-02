@@ -1,0 +1,3 @@
+seeds=200 spans=60 services=4
+max conservation error on noise-free traces (s): 1.42e-14
+critical path span-set Jaccard, noisy vs noise-free: mean 0.713 median 0.938
