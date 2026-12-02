@@ -101,7 +101,7 @@ python -m agent_trace ingest traces.db examples/fragments.jsonl
 python -m agent_trace assemble traces.db --anomalies
 ```
 
-`assemble` rebuilds the tree and reports what it had to repair (missing parents, parent cycles, spans that never ended), the per-service clock offsets it inferred from the rule that a synchronous child lies inside its parent, the critical path, the root cause of each failure, token and cost totals per service, and slow outliers by robust z-score. In Python: `SpanStore.ingest`, `SpanStore.spans`, `assemble.assemble`, `assemble.attribute_failure`, `assemble.token_accounting`, `anomaly.detect`. See STATUS.md for measured figures and docs/EVOLUTION.md for design and limits.
+`assemble` rebuilds the tree and reports what it had to repair (missing parents, parent cycles, spans that never ended), the per-service clock offsets it inferred from the rule that a synchronous child lies inside its parent, the critical path, the root cause of each failure, token and cost totals per service, and slow outliers by robust z-score. In Python: `SpanStore.ingest`, `SpanStore.spans`, `assemble.assemble`, `assemble.attribute_failure`, `assemble.token_accounting`, `anomaly.detect`. `causal.critical_path` attributes the root duration to spans and to the waits on call, sequence, handoff and retry edges (set `follows_from` and `retry_of` span attributes to mark the last two). `replay.Recording` re-drives an agent against recorded `replay.input` and `replay.output` attributes and reports divergence. `SpanStore.compact` and `expire` manage growth. See STATUS.md for measured figures and docs/EVOLUTION.md for design and limits.
 
 ## Keeping sensitive data out
 
