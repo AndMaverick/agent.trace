@@ -1,0 +1,5 @@
+{"trace":"t1","span":"a","service":"gateway","name":"request","start":100.0}
+{"trace":"t1","span":"b","parent":"a","service":"worker","name":"plan","start":96.0,"end":99.5}
+{"trace":"t1","span":"c","parent":"b","service":"worker","name":"llm.call","kind":"llm","start":96.5,"end":99.0,"cost":0.004,"attrs":{"gen_ai.usage.input_tokens":900,"gen_ai.usage.output_tokens":120}}
+{"trace":"t1","span":"d","parent":"zz","service":"tools","name":"search","start":101.0,"end":102.0,"error":"Timeout: upstream"}
+{"trace":"t1","span":"a","end":104.0}

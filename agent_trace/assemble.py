@@ -74,12 +74,12 @@ def assemble(records: list[dict[str, Any]], *, correct_skew: bool = True) -> Ass
     for r in list(recs.values()):  # missing parents become synthetic spans covering their children
         p = r["parent"]
         if p is not None and p not in recs:
-            kids = [c for c in recs.values() if c["parent"] == p]
-            ends = [c["end"] if c["end"] is not None else c["start"] for c in kids]
-            recs[p] = {"trace": r["trace"], "span": p, "parent": None, "service": kids[0]["service"], "name": f"<missing {p}>",
-                       "kind": "span", "start": min(c["start"] for c in kids), "end": max(ends), "cost": 0.0, "error": None,
+            orphans = [c for c in recs.values() if c["parent"] == p]
+            ends = [c["end"] if c["end"] is not None else c["start"] for c in orphans]
+            recs[p] = {"trace": r["trace"], "span": p, "parent": None, "service": orphans[0]["service"], "name": f"<missing {p}>",
+                       "kind": "span", "start": min(c["start"] for c in orphans), "end": max(ends), "cost": 0.0, "error": None,
                        "attrs": {"synthetic": True}, "events": []}
-            repairs.append({"kind": "synthetic_parent", "span": p, "children": sorted(c["span"] for c in kids)})
+            repairs.append({"kind": "synthetic_parent", "span": p, "children": sorted(c["span"] for c in orphans)})
     for k in sorted(recs):  # cut cycles at the member that started last
         seen, cur = [], k
         while cur is not None and cur in recs and cur not in seen:

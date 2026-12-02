@@ -92,6 +92,17 @@ python -m agent_trace waterfall run.jsonl
 python -m agent_trace convert run.jsonl --to otlp|chrome|folded
 ```
 
+## Joining spans from several processes
+
+Fragments (a start from one process, an end from another, a late attribute) go into a durable SQLite store. Redelivery is ignored, arrival order does not matter, and a batch is all or nothing.
+
+```
+python -m agent_trace ingest traces.db examples/fragments.jsonl
+python -m agent_trace assemble traces.db --anomalies
+```
+
+`assemble` rebuilds the tree and reports what it had to repair (missing parents, parent cycles, spans that never ended), the per-service clock offsets it inferred from the rule that a synchronous child lies inside its parent, the critical path, the root cause of each failure, token and cost totals per service, and slow outliers by robust z-score. In Python: `SpanStore.ingest`, `SpanStore.spans`, `assemble.assemble`, `assemble.attribute_failure`, `assemble.token_accounting`, `anomaly.detect`. See STATUS.md for measured figures and docs/EVOLUTION.md for design and limits.
+
 ## Keeping sensitive data out
 
 `Tracer(scrub=fn)` runs `fn(key, value)` on every attribute and event attribute as it is set, so a prompt can be dropped or masked before anything is stored or exported. Pair it with [guard.rails](https://github.com/AndMaverick/guard.rails) to redact personal data. `max_spans` bounds memory, and `dropped` counts what was not stored.
@@ -99,14 +110,14 @@ python -m agent_trace convert run.jsonl --to otlp|chrome|folded
 ## Honest limits
 
 - Timing is only as good as the clock. The default is monotonic for durations and the system clock for export timestamps, which can jump. Inject both for tests.
-- Spans from several processes are separate traces. Joining them is a collector's job, and this library does not propagate context across a network call.
+- Joining spans from several processes needs a shared trace id and span ids that you supply. This library does not propagate context across a network call. The store joins what you send it.
 - The hash chain detects edits. It does not prove the events happened, only that the record was not changed afterwards.
 - No token prices are built in. Prices change, and a wrong one is worse than none. Pass your own.
 
 ## Tests
 
 ```
-python -m unittest discover -s tests -t . -v
+python -m pytest -q   # or: python -m unittest discover -s tests -t . -v
 ```
 
 **Related repositories:** [mao-framework](https://github.com/AndMaverick/mao-framework) has a smaller module, `mao.trace`, that attaches cost to the span that incurred it. [incident.log](https://github.com/AndMaverick/incident.log) keeps the register of what happened once a trace shows something went wrong.

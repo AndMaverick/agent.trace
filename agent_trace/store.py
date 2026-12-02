@@ -6,6 +6,7 @@ they are folded at read time with a commutative, associative merge, so the merge
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -63,7 +64,14 @@ def _pick(values: list[Any]) -> Any:
 def merge(fragments: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Fold fragments of one span. Commutative and idempotent: start is the minimum seen, end the maximum, cost the maximum
     (a fragment carries the cost so far, not a delta), attributes merge per key, events union."""
-    parents, services, names, kinds, starts, ends, costs, errors = [], [], [], [], [], [], [], []
+    parents: list[Any] = []
+    services: list[Any] = []
+    names: list[Any] = []
+    kinds: list[Any] = []
+    starts: list[Any] = []
+    ends: list[Any] = []
+    costs: list[Any] = []
+    errors: list[Any] = []
     attrs: dict[str, list[Any]] = {}
     events: dict[str, dict[str, Any]] = {}
     trace = span = ""
@@ -112,6 +120,16 @@ class SpanStore:
         if conn is not None:
             conn.close()
             self._local.conn = None
+
+    def __enter__(self) -> SpanStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):  # interpreter shutdown
+            self.close()
 
     def ingest(self, fragments: Iterable[dict[str, Any]]) -> int:
         """Store a batch atomically. Returns the number of new fragments (redelivered ones are ignored). A bad fragment rejects the batch."""

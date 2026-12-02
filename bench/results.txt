@@ -1,0 +1,5 @@
+load: 0.87 0.26 0.09 3/105 905
+sync=FULL   threads=1 fragments=2000 ingest=27,339/s read+merge=18ms assemble=7ms
+sync=FULL   threads=4 fragments=8000 ingest=27,613/s read+merge=80ms assemble=51ms
+sync=NORMAL threads=1 fragments=2000 ingest=112,010/s read+merge=20ms assemble=12ms
+sync=NORMAL threads=4 fragments=8000 ingest=73,711/s read+merge=56ms assemble=35ms
