@@ -8,7 +8,7 @@ Measured on 2026-12-02 in a container with 2 shared CPUs. Load average at the st
 - New in this round: `store.py` 247, `assemble.py` 177, `causal.py` 142, `replay.py` 89, `anomaly.py` 54, `simulate.py` 47 lines, plus a CLI extension and tests in `test_store.py`, `test_causal.py`, `test_replay.py`.
 
 ## Tests
-- 73 tests, 73 passed, 0 failed, 1.68 s under `python -m unittest discover -s tests -t .` (load average 1.19 at the end). The 50 original tests are included and unchanged. `python -m coverage run -m pytest -q` also gives 73 passed.
+- 73 tests, 73 passed, 0 failed, 1.68 s under `python -m unittest discover -s tests -t .` (load average 1.19 at the end). The 48 original tests (verified by running the suite at ca3e235) are included and unchanged. `python -m coverage run -m pytest -q` also gives 73 passed.
 - Coverage (line, coverage 7.18.0): 98 percent total. `store.py` 92, `assemble.py` 100, `causal.py` 98, `replay.py` 96, `anomaly.py` 97, `simulate.py` 100, `cli.py` 94. Child processes of the kill tests are not traced.
 - `ruff check .` and `mypy` pass.
 - The single-writer SIGKILL test and the multi-process test (4 processes, one killed) were each repeated in isolation 3 to 5 times, all passed.
