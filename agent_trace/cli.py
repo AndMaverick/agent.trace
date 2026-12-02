@@ -6,7 +6,7 @@ import json
 import sys
 from typing import Any
 
-from . import analysis, anomaly, assemble, compare, export, report, store
+from . import analysis, anomaly, assemble, causal, compare, export, report, store
 from .model import Span
 
 
@@ -32,6 +32,7 @@ def _store_cmd(args: argparse.Namespace) -> int:
         out: dict[str, Any] = {
             "trace": trace, "spans": len(result.spans), "repairs": result.repairs, "clock_offsets": result.offsets,
             "critical_path": [s.name for s in analysis.critical_path(result.spans)],
+            "causal": causal.describe(result, causal.critical_path(result)),
             "failures": assemble.attribute_failure(result), "tokens": assemble.token_accounting(result)}
         if args.anomalies:
             out["anomalies"] = [a.__dict__ for a in anomaly.detect(result.spans)]
