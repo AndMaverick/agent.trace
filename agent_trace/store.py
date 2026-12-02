@@ -197,6 +197,48 @@ class SpanStore:
             grouped.setdefault(span, []).append(json.loads(payload))
         return [merge(grouped[k]) for k in sorted(grouped)]
 
+    def compact(self, trace: str | None = None) -> int:
+        """Replace each span's fragments with one merged fragment. The merged view is unchanged (the fold is idempotent).
+        Returns the number of rows removed. Runs in one transaction."""
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            where, args = ("WHERE trace=?", (trace,)) if trace is not None else ("", ())
+            rows = conn.execute(f"SELECT trace, span, payload, ingested FROM fragments {where} ORDER BY seq", args).fetchall()
+            grouped: dict[tuple[str, str], list[tuple[dict[str, Any], float]]] = {}
+            for tr, sp, payload, ing in rows:
+                grouped.setdefault((tr, sp), []).append((json.loads(payload), ing))
+            removed = 0
+            for (tr, sp), items in grouped.items():
+                if len(items) < 2:
+                    continue
+                merged = merge([f for f, _ in items])
+                text = _canon(merged)
+                newest = max(i for _, i in items)
+                conn.execute("DELETE FROM fragments WHERE trace=? AND span=?", (tr, sp))
+                conn.execute("INSERT INTO fragments (trace, span, digest, payload, ingested) VALUES (?,?,?,?,?)",
+                             (tr, sp, hashlib.sha256(text.encode()).hexdigest(), text, newest))
+                removed += len(items) - 1
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        return removed
+
+    def expire(self, before: float) -> int:
+        """Delete every trace whose newest fragment was ingested before ``before`` (epoch seconds). Rows written before schema
+        version 1 carry ingested=0 and so expire under any positive cutoff. Returns fragments removed."""
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute("DELETE FROM fragments WHERE trace IN (SELECT trace FROM fragments GROUP BY trace HAVING MAX(ingested) < ?)", (before,))
+            n = cur.rowcount
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        return int(n)
+
     def version(self) -> int:
         return int(self._conn().execute("PRAGMA user_version").fetchone()[0])
 

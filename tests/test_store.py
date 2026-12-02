@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 from agent_trace import anomaly, assemble, cli, simulate, store
@@ -38,6 +39,17 @@ while True:
     s.ingest([{"trace": "t", "span": f"{b}-{i}", "start": float(i)} for i in range(5)])
     print(b, flush=True)
     b += 1
+"""
+
+
+MP_WRITER = """
+import sys
+from agent_trace import store
+s = store.SpanStore(sys.argv[1])
+w, n = int(sys.argv[2]), int(sys.argv[3])
+for b in range(n):
+    s.ingest([{"trace": "t", "span": f"{w}-{b}-{i}", "start": float(i)} for i in range(5)])
+    print(b, flush=True)
 """
 
 
@@ -277,6 +289,54 @@ class StoreTests(unittest.TestCase):
         [x.start() for x in ts]
         [x.join() for x in ts]
         self.assertEqual(errors, [])
+
+    def test_compact_keeps_merged_view_and_expire_removes_old_traces(self):
+        with store.SpanStore(str(self.tmp / "c.db")) as s:
+            s.ingest(frags(20, trace="old"))
+            before = json.dumps(s.spans("old"), sort_keys=True)
+            self.assertEqual(s.compact(), 20)
+            self.assertEqual(s.fragment_count(), 20)
+            self.assertEqual(json.dumps(s.spans("old"), sort_keys=True), before)
+            self.assertEqual(s.compact(), 0)
+            self.assertEqual(s.ingest(frags(20, trace="old")), 40)  # redelivery after compaction re-adds rows but cannot change the view
+            self.assertEqual(json.dumps(s.spans("old"), sort_keys=True), before)
+            cutoff = time.time() + 1
+            s.ingest(frags(5, trace="new"))
+            self.assertEqual(s.expire(cutoff - 0.5 - 1), 0)  # nothing is older than a cutoff in the past
+            self.assertGreater(s.expire(time.time() + 1), 0)
+            self.assertEqual(s.traces(), [])
+
+    def test_multi_process_writers_one_sigkilled(self):
+        path = str(self.tmp / "mp.db")
+        store.SpanStore(path).close()
+        script = MP_WRITER
+        procs = [subprocess.Popen([sys.executable, "-c", script, path, str(w), "40" if w else "100000"], stdout=subprocess.PIPE, text=True)
+                 for w in range(4)]
+        victim = procs[0]
+        acked_victim = -1
+        for line in victim.stdout:
+            acked_victim = int(line)
+            if acked_victim >= 20:
+                break
+        os.kill(victim.pid, signal.SIGKILL)
+        victim.wait()
+        survivors = {}
+        for w, p in enumerate(procs[1:], start=1):
+            survivors[w] = [int(x) for x in p.stdout.read().split()]
+            self.assertEqual(p.wait(), 0)
+        for p in procs:
+            p.stdout.close()
+        with store.SpanStore(path) as s:
+            self.assertEqual(s.check(), "ok")
+            n = s.fragment_count()
+            by_writer = dict.fromkeys(range(4), 0)
+            for sp in s.spans("t"):
+                by_writer[int(sp["span"].split("-")[0])] += 1
+            for w in (1, 2, 3):
+                self.assertEqual(by_writer[w], 40 * 5)  # survivors lost nothing despite the kill and the contention
+            self.assertEqual(by_writer[0] % 5, 0)  # the killed writer left only whole batches
+            self.assertGreaterEqual(by_writer[0], (acked_victim + 1) * 5)
+            self.assertEqual(n, sum(by_writer.values()))
 
 
 if __name__ == "__main__":
