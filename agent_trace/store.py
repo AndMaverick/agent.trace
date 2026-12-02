@@ -11,10 +11,14 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable
 from typing import Any
 
-_SCHEMA = """
+SCHEMA_VERSION = 1
+# Version 0 (shipped first): fragments(seq, trace, span, digest, payload), no user_version set.
+# Version 1: adds fragments.ingested (epoch seconds, 0 for rows that predate it) for retention.
+_BASE = """
 CREATE TABLE IF NOT EXISTS fragments (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     trace TEXT NOT NULL, span TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
@@ -22,6 +26,35 @@ CREATE TABLE IF NOT EXISTS fragments (
 );
 CREATE INDEX IF NOT EXISTS fragments_trace ON fragments (trace);
 """
+
+
+class SchemaError(RuntimeError):
+    """The database was written by a newer version of this library."""
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring the database to SCHEMA_VERSION. Safe under concurrent opens: the upgrade runs in one IMMEDIATE transaction and rechecks."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise SchemaError(f"database schema {version} is newer than this library's {SCHEMA_VERSION}")
+        if version < 1:
+            for stmt in [s.strip() for s in _BASE.split(";") if s.strip()]:
+                conn.execute(stmt)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(fragments)")}
+            if "ingested" not in cols:
+                conn.execute("ALTER TABLE fragments ADD COLUMN ingested REAL NOT NULL DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS fragments_ingested ON fragments (ingested)")
+            conn.execute("PRAGMA user_version=1")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 _FIELDS = {"trace", "span", "parent", "service", "name", "kind", "start", "end", "cost", "error", "attrs", "events"}
 
 
@@ -103,7 +136,7 @@ class SpanStore:
         self.path, self._sync, self._busy = path, synchronous.upper(), busy_ms
         self._local = threading.local()
         conn = self._conn()
-        conn.executescript(_SCHEMA)
+        _migrate(conn)
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -139,10 +172,11 @@ class SpanStore:
             text = _canon(f)
             rows.append((f["trace"], f["span"], hashlib.sha256(text.encode()).hexdigest(), text))
         conn = self._conn()
+        now = time.time()
         conn.execute("BEGIN IMMEDIATE")
         try:
             before = conn.total_changes
-            conn.executemany("INSERT OR IGNORE INTO fragments (trace, span, digest, payload) VALUES (?,?,?,?)", rows)
+            conn.executemany("INSERT OR IGNORE INTO fragments (trace, span, digest, payload, ingested) VALUES (?,?,?,?,?)", [(*r, now) for r in rows])
             added = conn.total_changes - before
             conn.execute("COMMIT")
         except BaseException:
@@ -162,6 +196,9 @@ class SpanStore:
         for span, payload in self._conn().execute("SELECT span, payload FROM fragments WHERE trace=? ORDER BY seq", (trace,)):
             grouped.setdefault(span, []).append(json.loads(payload))
         return [merge(grouped[k]) for k in sorted(grouped)]
+
+    def version(self) -> int:
+        return int(self._conn().execute("PRAGMA user_version").fetchone()[0])
 
     def check(self) -> str:
         """SQLite integrity check; 'ok' when the file is sound."""

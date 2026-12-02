@@ -4,7 +4,9 @@ import json
 import os
 import pathlib
 import random
+import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -233,6 +235,48 @@ class StoreTests(unittest.TestCase):
                 else:
                     before += bad
         self.assertLess(after, before * 0.7)  # measured ratio is about 0.46; the bound leaves room for seed variation
+
+    def test_upgrade_from_shipped_v0_schema(self):
+        # fixture written by the store code at commit a4a98d1 (schema without user_version or the ingested column)
+        fixture = pathlib.Path(__file__).parent / "fixtures" / "schema_v0_a4a98d1.db"
+        db = self.tmp / "old.db"
+        shutil.copy(fixture, db)
+        self.assertEqual(sqlite3.connect(str(db)).execute("PRAGMA user_version").fetchone()[0], 0)
+        with store.SpanStore(str(db)) as s:
+            self.assertEqual(s.version(), store.SCHEMA_VERSION)
+            self.assertEqual(s.fragment_count(), 2)
+            rec = s.spans("t")[0]
+            self.assertEqual((rec["start"], rec["end"]), (1.0, 3.0))
+            self.assertEqual(s.ingest([{"trace": "t", "span": "1", "start": 1.0, "name": "x"}]), 0)  # old rows keep their dedupe digests
+            self.assertEqual(s.ingest([{"trace": "t", "span": "2", "start": 2.0}]), 1)
+            self.assertEqual(s.check(), "ok")
+
+    def test_upgrade_is_idempotent_and_newer_schema_is_refused(self):
+        path = str(self.tmp / "n.db")
+        store.SpanStore(path).close()
+        store.SpanStore(path).close()
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA user_version=99")
+        conn.close()
+        with self.assertRaises(store.SchemaError):
+            store.SpanStore(path)
+
+    def test_concurrent_open_of_old_database_upgrades_once(self):
+        db = self.tmp / "old2.db"
+        shutil.copy(pathlib.Path(__file__).parent / "fixtures" / "schema_v0_a4a98d1.db", db)
+        errors = []
+
+        def work():
+            try:
+                with store.SpanStore(str(db)) as s:
+                    assert s.version() == store.SCHEMA_VERSION
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        ts = [threading.Thread(target=work) for _ in range(6)]
+        [x.start() for x in ts]
+        [x.join() for x in ts]
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":
