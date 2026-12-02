@@ -6,13 +6,40 @@ import json
 import sys
 from typing import Any
 
-from . import analysis, compare, export, report
+from . import analysis, anomaly, assemble, compare, export, report, store
 from .model import Span
 
 
 def _load(path: str, key: bytes | None, verify: bool = True) -> tuple[list[Span], dict[str, Any]]:
     with open(path, encoding="utf-8") as fh:
         return export.from_jsonl(fh.read(), key, verify)
+
+
+def _store_cmd(args: argparse.Namespace) -> int:
+    try:
+        db = store.SpanStore(args.db)
+        if args.cmd == "ingest":
+            src = sys.stdin if args.fragments == "-" else open(args.fragments, encoding="utf-8")  # noqa: SIM115
+            with src:
+                batch = [json.loads(line) for line in src if line.strip()]
+            print(json.dumps({"received": len(batch), "new": db.ingest(batch)}))
+            return 0
+        trace = args.trace or (db.traces() or [""])[0]
+        if args.trace is None and len(db.traces()) > 1:
+            print("error: several traces stored, pass --trace", file=sys.stderr)
+            return 2
+        result = assemble.assemble(db.spans(trace))
+        out: dict[str, Any] = {
+            "trace": trace, "spans": len(result.spans), "repairs": result.repairs, "clock_offsets": result.offsets,
+            "critical_path": [s.name for s in analysis.critical_path(result.spans)],
+            "failures": assemble.attribute_failure(result), "tokens": assemble.token_accounting(result)}
+        if args.anomalies:
+            out["anomalies"] = [a.__dict__ for a in anomaly.detect(result.spans)]
+        print(json.dumps(out, indent=2))
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,7 +58,16 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("candidate")
     d.add_argument("--threshold", type=float, default=20.0, help="percent self-time growth that counts as a regression")
     d.add_argument("--min-ms", type=float, default=0.0)
+    ing = sub.add_parser("ingest", help="load JSONL span fragments into a durable store")
+    ing.add_argument("db")
+    ing.add_argument("fragments", help="JSONL file of fragments, or - for stdin")
+    asm = sub.add_parser("assemble", help="reconstruct one stored trace and report repairs, skew, critical path, failures, tokens")
+    asm.add_argument("db")
+    asm.add_argument("--trace", help="trace id (default: the only trace)")
+    asm.add_argument("--anomalies", action="store_true", help="also list slow-outlier spans (robust z-score)")
     args = ap.parse_args(argv)
+    if args.cmd in ("ingest", "assemble"):
+        return _store_cmd(args)
     key = args.key.encode() if args.key else None
     try:
         if args.cmd == "verify":

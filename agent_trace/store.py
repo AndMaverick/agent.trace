@@ -1,0 +1,150 @@
+"""Durable span store: concurrent, idempotent ingestion of partial span fragments into SQLite (WAL).
+
+A fragment is any subset of a span's fields (a start-only record from one process, an end-only record from another,
+a late attribute update). Fragments are stored as immutable rows keyed by a content hash, so redelivery is a no-op, and
+they are folded at read time with a commutative, associative merge, so the merged span does not depend on arrival order.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+from collections.abc import Iterable
+from typing import Any
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS fragments (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace TEXT NOT NULL, span TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
+    UNIQUE (trace, span, digest)
+);
+CREATE INDEX IF NOT EXISTS fragments_trace ON fragments (trace);
+"""
+_FIELDS = {"trace", "span", "parent", "service", "name", "kind", "start", "end", "cost", "error", "attrs", "events"}
+
+
+def _canon(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def validate(fragment: dict[str, Any]) -> dict[str, Any]:
+    """Reject malformed fragments before they reach the store. Returns the fragment with ids coerced to strings."""
+    if not isinstance(fragment, dict):
+        raise ValueError("fragment must be an object")
+    unknown = set(fragment) - _FIELDS
+    if unknown:
+        raise ValueError(f"unknown fields: {sorted(unknown)}")
+    for key in ("trace", "span"):
+        if fragment.get(key) in (None, ""):
+            raise ValueError(f"fragment needs {key!r}")
+    out = dict(fragment)
+    out["trace"], out["span"] = str(out["trace"]), str(out["span"])
+    if out.get("parent") is not None:
+        out["parent"] = str(out["parent"])
+    for key in ("start", "end", "cost"):
+        value = out.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or abs(value) == float("inf")):
+            raise ValueError(f"{key} must be a finite number")
+    if out.get("cost") is not None and out["cost"] < 0:
+        raise ValueError("cost cannot be negative")
+    if out.get("attrs") is not None and not isinstance(out["attrs"], dict):
+        raise ValueError("attrs must be an object")
+    if out.get("events") is not None and not isinstance(out["events"], list):
+        raise ValueError("events must be a list")
+    return out
+
+
+def _pick(values: list[Any]) -> Any:
+    """Deterministic, order-independent choice among conflicting scalars."""
+    return min(values, key=_canon) if values else None
+
+
+def merge(fragments: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Fold fragments of one span. Commutative and idempotent: start is the minimum seen, end the maximum, cost the maximum
+    (a fragment carries the cost so far, not a delta), attributes merge per key, events union."""
+    parents, services, names, kinds, starts, ends, costs, errors = [], [], [], [], [], [], [], []
+    attrs: dict[str, list[Any]] = {}
+    events: dict[str, dict[str, Any]] = {}
+    trace = span = ""
+    for f in fragments:
+        trace, span = f["trace"], f["span"]
+        for bucket, key in ((parents, "parent"), (services, "service"), (names, "name"), (kinds, "kind"), (starts, "start"),
+                            (ends, "end"), (costs, "cost"), (errors, "error")):
+            if f.get(key) is not None:
+                bucket.append(f[key])
+        for k, v in (f.get("attrs") or {}).items():
+            attrs.setdefault(k, []).append(v)
+        for e in f.get("events") or []:
+            events[_canon(e)] = e
+    return {
+        "trace": trace, "span": span, "parent": _pick(parents), "service": _pick(services) or "unknown", "name": _pick(names),
+        "kind": _pick(kinds) or "span", "start": min(starts) if starts else None, "end": max(ends) if ends else None,
+        "cost": max(costs) if costs else 0.0, "error": _pick(errors),
+        "attrs": {k: _pick(v) for k, v in sorted(attrs.items())},
+        "events": [events[k] for k in sorted(events)],
+    }
+
+
+class SpanStore:
+    """SQLite-backed fragment store. Safe for many threads (one connection each) and many processes (WAL, busy timeout)."""
+
+    def __init__(self, path: str, *, synchronous: str = "FULL", busy_ms: int = 30_000) -> None:
+        if synchronous.upper() not in {"FULL", "NORMAL"}:
+            raise ValueError("synchronous must be FULL or NORMAL")
+        self.path, self._sync, self._busy = path, synchronous.upper(), busy_ms
+        self._local = threading.local()
+        conn = self._conn()
+        conn.executescript(_SCHEMA)
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.path, timeout=self._busy / 1000, isolation_level=None)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(f"PRAGMA synchronous={self._sync}")
+            conn.execute(f"PRAGMA busy_timeout={self._busy}")
+            self._local.conn = conn
+        return conn
+
+    def close(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
+
+    def ingest(self, fragments: Iterable[dict[str, Any]]) -> int:
+        """Store a batch atomically. Returns the number of new fragments (redelivered ones are ignored). A bad fragment rejects the batch."""
+        rows = []
+        for f in fragments:
+            f = validate(f)
+            text = _canon(f)
+            rows.append((f["trace"], f["span"], hashlib.sha256(text.encode()).hexdigest(), text))
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            before = conn.total_changes
+            conn.executemany("INSERT OR IGNORE INTO fragments (trace, span, digest, payload) VALUES (?,?,?,?)", rows)
+            added = conn.total_changes - before
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        return added
+
+    def traces(self) -> list[str]:
+        return [r[0] for r in self._conn().execute("SELECT DISTINCT trace FROM fragments ORDER BY trace")]
+
+    def fragment_count(self) -> int:
+        return int(self._conn().execute("SELECT COUNT(*) FROM fragments").fetchone()[0])
+
+    def spans(self, trace: str) -> list[dict[str, Any]]:
+        """Merged span records of one trace, sorted by id."""
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for span, payload in self._conn().execute("SELECT span, payload FROM fragments WHERE trace=? ORDER BY seq", (trace,)):
+            grouped.setdefault(span, []).append(json.loads(payload))
+        return [merge(grouped[k]) for k in sorted(grouped)]
+
+    def check(self) -> str:
+        """SQLite integrity check; 'ok' when the file is sound."""
+        return str(self._conn().execute("PRAGMA integrity_check").fetchone()[0])
